@@ -1,0 +1,38 @@
+name: Bug Report
+description: Report a bug or compatibility issue in a Zen Studios plugin
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: Clear summary of the issue and expected behavior.
+    validations:
+      required: true
+  - type: input
+    id: plugin-version
+    attributes:
+      label: Plugin Version
+      placeholder: "e.g. 0.1.0-SNAPSHOT"
+    validations:
+      required: true
+  - type: input
+    id: zenlib-version
+    attributes:
+      label: ZenLib Version
+      placeholder: "e.g. 0.1.0-SNAPSHOT"
+  - type: input
+    id: server-info
+    attributes:
+      label: Server Platform, Minecraft Version, and Java Version
+      placeholder: "e.g. Paper 26.4.1 #93, Java 25"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Reproduction Steps & Logs
+      description: Include steps to reproduce and any relevant console logs (remove secrets/IPs).
+    validations:
+      required: true

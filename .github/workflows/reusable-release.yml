@@ -1,0 +1,262 @@
+name: Reusable Release Pipeline
+
+on:
+  workflow_call:
+    inputs:
+      plugin-name:
+        description: Artifact base name (e.g. ZenLib, ZenVeinMine)
+        required: true
+        type: string
+      needs-zenlib:
+        description: Whether this plugin depends on ZenLib
+        required: false
+        default: true
+        type: boolean
+      zenlib-ref:
+        description: Pinned ZenLib tag or commit ref for release builds
+        required: false
+        default: main
+        type: string
+      retry-tag:
+        description: Optional existing release tag (e.g. v1.0.0) to retry artifact publication without recreating the release
+        required: false
+        default: ""
+        type: string
+      modrinth-game-versions:
+        description: JSON array of verified Minecraft versions for Modrinth
+        required: false
+        default: '["1.21", "1.21.11", "26.3", "26.4.1"]'
+        type: string
+      modrinth-loaders:
+        description: JSON array of verified server loaders for Modrinth (add folia only when verified)
+        required: false
+        default: '["paper", "purpur"]'
+        type: string
+    secrets:
+      MODRINTH_TOKEN:
+        required: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: release-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  release-please:
+    name: Release Please
+    if: ${{ inputs.retry-tag == '' && vars.RELEASE_ENABLED == 'true' }}
+    runs-on: ubuntu-latest
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+      version: ${{ steps.release.outputs.version }}
+      body: ${{ steps.release.outputs.body }}
+    steps:
+      - name: Run Release Please
+        id: release
+        uses: googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071 # v4
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+  publish-artifacts:
+    name: Build, Verify & Publish Release Artifacts
+    needs: release-please
+    if: ${{ always() && ((needs.release-please.result == 'success' && needs.release-please.outputs.release_created == 'true') || (inputs.retry-tag != '' && vars.RELEASE_ENABLED == 'true')) }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve release metadata
+        id: meta
+        env:
+          RETRY_TAG: ${{ inputs.retry-tag }}
+          RP_TAG: ${{ needs.release-please.outputs.tag_name }}
+          RP_VERSION: ${{ needs.release-please.outputs.version }}
+        run: |
+          TAG="${RETRY_TAG:-$RP_TAG}"
+          VERSION="${RP_VERSION:-${TAG#v}}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if [[ "$VERSION" == *"-alpha"* ]]; then
+            echo "channel=alpha" >> "$GITHUB_OUTPUT"
+          elif [[ "$VERSION" == *"-beta"* || "$VERSION" == *"-rc"* ]]; then
+            echo "channel=beta" >> "$GITHUB_OUTPUT"
+          else
+            echo "channel=release" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout exact release revision (${{ steps.meta.outputs.tag }})
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+          path: ${{ inputs.plugin-name }}
+
+      - name: Checkout ZenLib at pinned ref (${{ inputs.zenlib-ref }})
+        if: ${{ inputs.needs-zenlib }}
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: zenstudios-dev/ZenLib
+          ref: ${{ inputs.zenlib-ref }}
+          path: ZenLib
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@48b5f213c81028ace310571dc5ec0fbbca0b2947 # v4
+        with:
+          build-root-directory: ${{ inputs.plugin-name }}
+
+      - name: Build and test release artifact
+        working-directory: ${{ inputs.plugin-name }}
+        run: ./gradlew clean check build --no-daemon --console=plain -PbuildJava=21
+
+      - name: Verify universal JAR and compute SHA-256
+        id: artifact
+        working-directory: ${{ inputs.plugin-name }}
+        env:
+          PLUGIN_NAME: ${{ inputs.plugin-name }}
+          NEEDS_ZENLIB: ${{ inputs.needs-zenlib }}
+          EXPECTED_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, os, struct, zipfile
+          from pathlib import Path
+
+          plugin = os.environ["PLUGIN_NAME"]
+          needs_zenlib = os.environ["NEEDS_ZENLIB"].lower() == "true"
+          expected_ver = os.environ["EXPECTED_VERSION"]
+          libs = Path("build/libs")
+          jars = [
+              p for p in sorted(libs.glob(f"{plugin}-*.jar"))
+              if not p.name.endswith(("-sources.jar", "-javadoc.jar", "-plain.jar"))
+          ]
+          assert len(jars) == 1, f"Expected 1 release JAR, found: {jars}"
+          jar = jars[0]
+
+          with zipfile.ZipFile(jar) as zf:
+              names = zf.namelist()
+              assert "paper-plugin.yml" in names, "Missing paper-plugin.yml"
+              assert "plugin.yml" not in names, "Unexpected plugin.yml"
+              assert not any(n.startswith(("org/bukkit/", "io/papermc/")) for n in names), "Paper API shaded!"
+              if needs_zenlib:
+                  assert not any(n.startswith("com/zenstudios/zenlib/") for n in names), "ZenLib shaded!"
+              for cls in [n for n in names if n.endswith(".class") and (n.startswith("com/zenstudios/") or n.startswith("me/maybeizen/"))]:
+                  major = struct.unpack(">H", zf.read(cls)[6:8])[0]
+                  assert major == 65, f"{cls} bytecode major {major} != 65"
+
+          digest = hashlib.sha256(jar.read_bytes()).hexdigest()
+          sha_file = jar.with_suffix(".jar.sha256")
+          sha_file.write_text(f"{digest}  {jar.name}\n", encoding="utf-8")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"jar_path={jar.resolve()}\n")
+              out.write(f"sha_path={sha_file.resolve()}\n")
+              out.write(f"jar_name={jar.name}\n")
+              out.write(f"sha256={digest}\n")
+          print(f"Verified {jar.name} (expected version {expected_ver}, sha256={digest})")
+          PY
+
+      - name: Upload verified JAR and checksum to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${{ steps.meta.outputs.tag }}" \
+            "${{ steps.artifact.outputs.jar_path }}" \
+            "${{ steps.artifact.outputs.sha_path }}" \
+            --repo "${{ github.repository }}" \
+            --clobber
+
+      - name: Publish exact same JAR to Modrinth (when enabled)
+        if: ${{ vars.MODRINTH_ENABLED == 'true' && vars.MODRINTH_PROJECT_ID != '' && secrets.MODRINTH_TOKEN != '' }}
+        env:
+          MODRINTH_TOKEN: ${{ secrets.MODRINTH_TOKEN }}
+          MODRINTH_PROJECT_ID: ${{ vars.MODRINTH_PROJECT_ID }}
+          MODRINTH_ZENLIB_PROJECT_ID: ${{ vars.MODRINTH_ZENLIB_PROJECT_ID }}
+          PLUGIN_NAME: ${{ inputs.plugin-name }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          CHANNEL: ${{ steps.meta.outputs.channel }}
+          GAME_VERSIONS: ${{ inputs.modrinth-game-versions }}
+          LOADERS: ${{ inputs.modrinth-loaders }}
+          NEEDS_ZENLIB: ${{ inputs.needs-zenlib }}
+          JAR_PATH: ${{ steps.artifact.outputs.jar_path }}
+          JAR_NAME: ${{ steps.artifact.outputs.jar_name }}
+          RELEASE_BODY: ${{ needs.release-please.outputs.body }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request, uuid
+          from pathlib import Path
+
+          token = os.environ["MODRINTH_TOKEN"]
+          project_id = os.environ["MODRINTH_PROJECT_ID"]
+          version = os.environ["VERSION"]
+          plugin = os.environ["PLUGIN_NAME"]
+          jar_path = Path(os.environ["JAR_PATH"])
+          jar_name = os.environ["JAR_NAME"]
+
+          # Idempotency check: skip if this version_number already exists on Modrinth.
+          req = urllib.request.Request(
+              f"https://api.modrinth.com/v2/project/{project_id}/version",
+              headers={"Authorization": token, "User-Agent": f"zenstudios-dev/{plugin}"},
+          )
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              existing = json.loads(resp.read().decode("utf-8"))
+          if any(v.get("version_number") == version for v in existing):
+              print(f"Modrinth version {version} already exists for {project_id}; skipping duplicate upload.")
+              raise SystemExit(0)
+
+          deps = []
+          zenlib_pid = os.environ.get("MODRINTH_ZENLIB_PROJECT_ID", "").strip()
+          if os.environ["NEEDS_ZENLIB"].lower() == "true" and zenlib_pid:
+              deps.append({"project_id": zenlib_pid, "dependency_type": "required"})
+
+          metadata = {
+              "name": f"{plugin} {version}",
+              "version_number": version,
+              "changelog": os.environ.get("RELEASE_BODY") or f"Release {version}",
+              "dependencies": deps,
+              "game_versions": json.loads(os.environ["GAME_VERSIONS"]),
+              "version_type": os.environ["CHANNEL"],
+              "loaders": json.loads(os.environ["LOADERS"]),
+              "featured": os.environ["CHANNEL"] == "release",
+              "project_id": project_id,
+              "file_parts": ["primary_jar"],
+              "primary_file": "primary_jar",
+          }
+
+          boundary = f"----ZenStudios{uuid.uuid4().hex}"
+          parts = []
+          parts.append(
+              f"--{boundary}\r\n"
+              f'Content-Disposition: form-data; name="data"\r\n'
+              f"Content-Type: application/json\r\n\r\n"
+              f"{json.dumps(metadata)}\r\n".encode("utf-8")
+          )
+          parts.append(
+              f"--{boundary}\r\n"
+              f'Content-Disposition: form-data; name="primary_jar"; filename="{jar_name}"\r\n'
+              f"Content-Type: application/java-archive\r\n\r\n".encode("utf-8")
+              + jar_path.read_bytes()
+              + b"\r\n"
+          )
+          parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+          body = b"".join(parts)
+
+          upload = urllib.request.Request(
+              "https://api.modrinth.com/v2/version",
+              data=body,
+              method="POST",
+              headers={
+                  "Authorization": token,
+                  "User-Agent": f"zenstudios-dev/{plugin}",
+                  "Content-Type": f"multipart/form-data; boundary={boundary}",
+              },
+          )
+          with urllib.request.urlopen(upload, timeout=120) as resp:
+              created = json.loads(resp.read().decode("utf-8"))
+              print(f"Published to Modrinth: version id={created['id']} ({version}, channel={os.environ['CHANNEL']})")
+          PY
