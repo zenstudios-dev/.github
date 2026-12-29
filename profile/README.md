@@ -12,7 +12,7 @@ All Zen Studios plugins are built in Java using Gradle Kotlin DSL, share foundat
 
 | Repository | Description | Status | License |
 |---|---|---|---|
-| [ZenLib](https://github.com/zenstudios-dev/ZenLib) | Shared infrastructure and developer API for the Zen Studios Minecraft plugin ecosystem. | Phase 1 Core Verified (Paper 1.21–26.4.1, Purpur 26.4.1, Folia 26.3) | LGPL-3.0 |
+| [ZenLib](https://github.com/zenstudios-dev/ZenLib) | Shared infrastructure and developer API for the Zen Studios Minecraft plugin ecosystem. |Paper 1.21–26.4.1, Purpur 26.4.1, Folia 26.3 | LGPL-3.0 |
 
 ### Active & Existing Plugins
 
