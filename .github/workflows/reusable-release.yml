@@ -172,7 +172,7 @@ jobs:
             --clobber
 
       - name: Publish exact same JAR to Modrinth (when enabled)
-        if: ${{ vars.MODRINTH_ENABLED == 'true' && vars.MODRINTH_PROJECT_ID != '' && secrets.MODRINTH_TOKEN != '' }}
+        if: ${{ vars.MODRINTH_ENABLED == 'true' && vars.MODRINTH_PROJECT_ID != '' }}
         env:
           MODRINTH_TOKEN: ${{ secrets.MODRINTH_TOKEN }}
           MODRINTH_PROJECT_ID: ${{ vars.MODRINTH_PROJECT_ID }}
@@ -191,7 +191,10 @@ jobs:
           import json, os, urllib.request, uuid
           from pathlib import Path
 
-          token = os.environ["MODRINTH_TOKEN"]
+          token = os.environ.get("MODRINTH_TOKEN", "").strip()
+          if not token:
+              print("MODRINTH_TOKEN secret is not configured; skipping Modrinth upload.")
+              raise SystemExit(0)
           project_id = os.environ["MODRINTH_PROJECT_ID"]
           version = os.environ["VERSION"]
           plugin = os.environ["PLUGIN_NAME"]
