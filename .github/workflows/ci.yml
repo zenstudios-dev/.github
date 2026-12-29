@@ -1,0 +1,21 @@
+name: Validate Organization Workflows
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-release-manager:
+    name: Test Release Manager Logic
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Run release manager unit and mock-server tests
+        run: python3 -m unittest discover -s tests -v
